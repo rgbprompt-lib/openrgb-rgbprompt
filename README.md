@@ -47,10 +47,10 @@ Helper executable hashes:
 Official Player packages re-sign the nested Mac helper with Developer ID (team `3ZEMHQZW5S`)
 and a new timestamp, so the **file** SHA-256 of `Contents/MacOS/OpenRGB` inside the Player
 app differs from the release zip. The unsigned bytes and the code-directory digest stay
-identical. For Player 0.8.0 the nested signed Mach-O is
-`3e173dcd92bd214cb3f1163cbcac1ba17191a2fe7abc3f3f601da2958dabf9cc`. Player 0.8.1 uses the
-same slim helper and the same re-sign step; confirm the nested hash in that release's
-`build-info.json` after packaging.
+identical.
+
+- Player 0.8.0 nested signed Mach-O: `3e173dcd92bd214cb3f1163cbcac1ba17191a2fe7abc3f3f601da2958dabf9cc`
+- Player 0.8.1 nested signed Mach-O: `eeea4c8401078274407684d6d85b9f7888835f7f0a1c7876e98805095babcd16`
 
 ## Previous release (kept)
 
