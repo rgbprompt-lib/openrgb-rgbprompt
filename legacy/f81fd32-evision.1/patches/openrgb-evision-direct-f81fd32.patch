@@ -1,0 +1,652 @@
+From 8e80807da2aa2134d9462404b8c63d7ecf71b749 Mon Sep 17 00:00:00 2001
+From: OpenRGB MR Prep <local-prep@localhost>
+Date: Mon, 2 Nov 2026 07:17:31 +0800
+Subject: [PATCH] Add Direct mode for EVision 320F:5000 bcdDevice 0x0103/0x0104
+
+Enable RAM-only per-key Direct streaming (HID command 0x12) for
+Redragon/EVision USB 320F:5000 firmware releases 0x0103 and 0x0104,
+whitelisted by bcdDevice. Other 320F:5000 releases keep the existing
+16 hardware modes plus slow Custom (0x11) unchanged.
+
+0x0104 does not ACK 0x12/0x13; use hid_read_timeout so the driver does
+not stall after the first 54-byte chunk. Cap each Direct frame at 126
+RGB triplets (documented framebuffer is 128) and keep a 100 ms
+keepalive while Direct is active. Leaving Direct sends 0x13.
+
+Direct is added alongside the stock modes rather than replacing them.
+Unplug/replug restores the keyboard; this change does not flash
+firmware or write persistent profiles.
+
+Hardware tested: Redragon EVision 320F:5000 bcdDevice 0x0104 on
+macOS (Apple Silicon) and Linux build verified.
+---
+ .../EVisionKeyboardController.cpp             | 111 ++++++++-
+ .../EVisionKeyboardController.h               |  25 +-
+ .../EVisionKeyboardControllerDetect.cpp       |  17 +-
+ .../RGBController_EVisionKeyboard.cpp         | 216 ++++++++++++++++--
+ .../RGBController_EVisionKeyboard.h           |  11 +
+ 5 files changed, 351 insertions(+), 29 deletions(-)
+
+diff --git a/Controllers/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardController.cpp b/Controllers/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardController.cpp
+index cf5f25c..6e1a290 100644
+--- a/Controllers/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardController.cpp
++++ b/Controllers/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardController.cpp
+@@ -14,11 +14,12 @@
+ #include "EVisionKeyboardController.h"
+ #include "StringUtils.h"
+ 
+-EVisionKeyboardController::EVisionKeyboardController(hid_device* dev_handle, const char* path, std::string dev_name)
++EVisionKeyboardController::EVisionKeyboardController(hid_device* dev_handle, const char* path, std::string dev_name, bool direct_supported)
+ {
+-    dev         = dev_handle;
+-    location    = path;
+-    name        = dev_name;
++    dev                     = dev_handle;
++    location                = path;
++    name                    = dev_name;
++    this->direct_supported  = direct_supported;
+ }
+ 
+ EVisionKeyboardController::~EVisionKeyboardController()
+@@ -49,11 +50,59 @@ std::string EVisionKeyboardController::GetSerialString()
+     return(StringUtils::wstring_to_string(serial_string));
+ }
+ 
++bool EVisionKeyboardController::SupportsDirect()
++{
++    return(direct_supported);
++}
++
+ void EVisionKeyboardController::SetKeyboardColors
+     (
+     unsigned char *     color_data,
+     unsigned int        size
+     )
++{
++    /*-----------------------------------------------------*\
++    | Direct-capable 320F:5000 firmware uses a different    |
++    | base offset for the persistent 0x11 color region.     |
++    \*-----------------------------------------------------*/
++    unsigned short data_offset = direct_supported ? 0x0200 : 0x0000;
++
++    SetKeyboardColorsEx
++        (
++        EVISION_KB_COMMAND_WRITE_CUSTOM_COLOR_DATA,
++        data_offset,
++        color_data,
++        size
++        );
++}
++
++void EVisionKeyboardController::SetKeyboardColorsDirect
++    (
++    unsigned char *     color_data,
++    unsigned int        size
++    )
++{
++    if(!direct_supported)
++    {
++        return;
++    }
++
++    SetKeyboardColorsEx
++        (
++        EVISION_KB_COMMAND_SEND_DYNAMIC_COLOR_DATA,
++        0x0000,
++        color_data,
++        size
++        );
++}
++
++void EVisionKeyboardController::SetKeyboardColorsEx
++    (
++    unsigned char       command,
++    unsigned short      data_offset,
++    unsigned char *     color_data,
++    unsigned int        size
++    )
+ {
+     unsigned int    packet_size = 0;
+     unsigned int    packet_offset = 0;
+@@ -71,9 +120,10 @@ void EVisionKeyboardController::SetKeyboardColors
+ 
+         SendKeyboardData
+             (
++            command,
+             &color_data[packet_offset],
+             packet_size,
+-            packet_offset
++            data_offset + packet_offset
+             );
+ 
+         size           -= packet_size;
+@@ -81,6 +131,36 @@ void EVisionKeyboardController::SetKeyboardColors
+     }
+ }
+ 
++void EVisionKeyboardController::SendKeyboardDirectEnd()
++{
++    if(!direct_supported)
++    {
++        return;
++    }
++
++    char usb_buf[64];
++
++    /*-----------------------------------------------------*\
++    | Zero out buffer                                       |
++    \*-----------------------------------------------------*/
++    memset(usb_buf, 0x00, sizeof(usb_buf));
++
++    /*-----------------------------------------------------*\
++    | Set up End Dynamic Color (0x13) packet                |
++    \*-----------------------------------------------------*/
++    usb_buf[0x00] = 0x04;
++    usb_buf[0x03] = EVISION_KB_COMMAND_END_DYNAMIC_COLOR_DATA;
++
++    ComputeChecksum(usb_buf);
++
++    /*-----------------------------------------------------*\
++    | Send packet.  0104 does not ACK 0x13; use a short     |
++    | timed read so ACK-capable revisions still drain.      |
++    \*-----------------------------------------------------*/
++    hid_write(dev, (unsigned char *)usb_buf, 64);
++    hid_read_timeout(dev, (unsigned char *)usb_buf, 64, 10);
++}
++
+ void EVisionKeyboardController::SendKeyboardMode
+     (
+     unsigned char       mode
+@@ -189,6 +269,7 @@ void EVisionKeyboardController::SendKeyboardEnd()
+ 
+ void EVisionKeyboardController::SendKeyboardData
+     (
++    unsigned char       command,
+     unsigned char *     data,
+     unsigned char       data_size,
+     unsigned short      data_offset
+@@ -202,10 +283,10 @@ void EVisionKeyboardController::SendKeyboardData
+     memset(usb_buf, 0x00, sizeof(usb_buf));
+ 
+     /*-----------------------------------------------------*\
+-    | Set up Keyboard Color Data (0x11) packet              |
++    | Set up Keyboard Color Data packet                     |
+     \*-----------------------------------------------------*/
+     usb_buf[0x00]           = 0x04;
+-    usb_buf[0x03]           = 0x11;
++    usb_buf[0x03]           = command;
+ 
+     usb_buf[0x04]           = data_size;
+     usb_buf[0x05]           = data_offset & 0x00FF;
+@@ -225,7 +306,21 @@ void EVisionKeyboardController::SendKeyboardData
+     | Send packet                                           |
+     \*-----------------------------------------------------*/
+     hid_write(dev, (unsigned char *)usb_buf, 64);
+-    hid_read(dev, (unsigned char *)usb_buf, 64);
++
++    /*-----------------------------------------------------*\
++    | Command 0x12 (and 0x13) may not ACK on bcdDevice      |
++    | 0x0104.  A blocking hid_read stalls after the first   |
++    | 54-byte chunk.  Use a short timed read so ACK-capable |
++    | revisions (e.g. 0x0103) still drain their reply.      |
++    \*-----------------------------------------------------*/
++    if(command == EVISION_KB_COMMAND_SEND_DYNAMIC_COLOR_DATA)
++    {
++        hid_read_timeout(dev, (unsigned char *)usb_buf, 64, 10);
++    }
++    else
++    {
++        hid_read(dev, (unsigned char *)usb_buf, 64);
++    }
+ }
+ 
+ void EVisionKeyboardController::SendKeyboardParameter
+diff --git a/Controllers/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardController.h b/Controllers/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardController.h
+index d8f5d1c..ffc0d46 100644
+--- a/Controllers/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardController.h
++++ b/Controllers/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardController.h
+@@ -25,6 +25,8 @@ enum
+     EVISION_KB_COMMAND_SET_PARAMETER                = 0x06, /* Set parameter command    */
+     EVISION_KB_COMMAND_READ_CUSTOM_COLOR_DATA       = 0x10, /* Read custom color data   */
+     EVISION_KB_COMMAND_WRITE_CUSTOM_COLOR_DATA      = 0x11, /* Write custom color data  */
++    EVISION_KB_COMMAND_SEND_DYNAMIC_COLOR_DATA      = 0x12, /* Write live color data     */
++    EVISION_KB_COMMAND_END_DYNAMIC_COLOR_DATA       = 0x13, /* End live color mode       */
+ };
+ 
+ enum
+@@ -60,6 +62,7 @@ enum
+     EVISION_KB_MODE_SURMOUNT                        = 0x11, /* "Surmount"               */
+     EVISION_KB_MODE_RAINBOW_WAVE_CIRCLE             = 0x12, /* "Fast and the Furious"   */
+     EVISION_KB_MODE_CUSTOM                          = 0x14, /* "Coastal"                */
++    EVISION_KB_MODE_DIRECT                          = 0xFF, /* Software controlled mode */
+ };
+ 
+ enum
+@@ -94,19 +97,29 @@ enum
+ class EVisionKeyboardController
+ {
+ public:
+-    EVisionKeyboardController(hid_device* dev_handle, const char* path, std::string dev_name);
++    EVisionKeyboardController(hid_device* dev_handle, const char* path, std::string dev_name, bool direct_supported);
+     ~EVisionKeyboardController();
+ 
+     std::string GetDeviceLocation();
+     std::string GetNameString();
+     std::string GetSerialString();
+ 
++    bool        SupportsDirect();
++
+     void        SetKeyboardColors
+                     (
+                     unsigned char *     color_data,
+                     unsigned int        size
+                     );
+ 
++    void        SetKeyboardColorsDirect
++                    (
++                    unsigned char *     color_data,
++                    unsigned int        size
++                    );
++
++    void        SendKeyboardDirectEnd();
++
+     void        SendKeyboardBegin();
+ 
+     void        SendKeyboardMode
+@@ -128,6 +141,7 @@ public:
+ 
+     void        SendKeyboardData
+                     (
++                    unsigned char       command,
+                     unsigned char *     data,
+                     unsigned char       data_size,
+                     unsigned short      data_offset
+@@ -139,6 +153,15 @@ private:
+     hid_device*             dev;
+     std::string             location;
+     std::string             name;
++    bool                    direct_supported;
++
++    void        SetKeyboardColorsEx
++                    (
++                    unsigned char       command,
++                    unsigned short      data_offset,
++                    unsigned char *     color_data,
++                    unsigned int        size
++                    );
+ 
+     void        ComputeChecksum
+                     (
+diff --git a/Controllers/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardControllerDetect.cpp b/Controllers/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardControllerDetect.cpp
+index ac14801..30306b7 100644
+--- a/Controllers/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardControllerDetect.cpp
++++ b/Controllers/EVisionKeyboardController/EVisionKeyboardController/EVisionKeyboardControllerDetect.cpp
+@@ -45,6 +45,15 @@
+ #define EVISION_5078_PID                            0x5078
+ #define EVISION_5084_PID                            0x5084
+ 
++/*---------------------------------------------------------*\
++| 320F:5000 firmware revisions known to accept the RAM-only |
++| dynamic color command (0x12).  0x0103 is the K551RGB-1 V2 |
++| revision documented by community research; 0x0104 is the  |
++| K552RGB-1 V2 / Kumara-class board verified in this change.|
++\*---------------------------------------------------------*/
++#define EVISION_5000_DIRECT_RELEASE_0103            0x0103
++#define EVISION_5000_DIRECT_RELEASE_0104            0x0104
++
+ DetectedControllers DetectEVisionKeyboards(hid_device_info* info, const std::string& name)
+ {
+     DetectedControllers detected_controllers;
+@@ -54,7 +63,13 @@ DetectedControllers DetectEVisionKeyboards(hid_device_info* info, const std::str
+ 
+     if(dev)
+     {
+-        EVisionKeyboardController*     controller     = new EVisionKeyboardController(dev, info->path, name);
++        bool direct_supported =
++            (info->vendor_id == EVISION_VID)
++            && (info->product_id == EVISION_5000_PID)
++            && ((info->release_number == EVISION_5000_DIRECT_RELEASE_0103)
++             || (info->release_number == EVISION_5000_DIRECT_RELEASE_0104));
++
++        EVisionKeyboardController*     controller     = new EVisionKeyboardController(dev, info->path, name, direct_supported);
+         RGBController_EVisionKeyboard* rgb_controller = new RGBController_EVisionKeyboard(controller);
+ 
+         detected_controllers.push_back(rgb_controller);
+diff --git a/Controllers/EVisionKeyboardController/EVisionV2KeyboardController/RGBController_EVisionKeyboard.cpp b/Controllers/EVisionKeyboardController/EVisionV2KeyboardController/RGBController_EVisionKeyboard.cpp
+index 12d4b55..d700c6f 100644
+--- a/Controllers/EVisionKeyboardController/EVisionV2KeyboardController/RGBController_EVisionKeyboard.cpp
++++ b/Controllers/EVisionKeyboardController/EVisionV2KeyboardController/RGBController_EVisionKeyboard.cpp
+@@ -10,11 +10,29 @@
+ |   SPDX-License-Identifier: GPL-2.0-or-later               |
+ \*---------------------------------------------------------*/
+ 
++#include <cstring>
+ #include "RGBController_EVisionKeyboard.h"
+ 
++using namespace std::chrono_literals;
++
+ //0xFFFFFFFF indicates an unused entry in matrix
+ #define NA  0xFFFFFFFF
+ 
++/*---------------------------------------------------------*\
++| Safe packed RGB slot count for command 0x12.              |
++|                                                           |
++| K551RGB-1 V2 firmware research documents a 128-slot XRAM  |
++| framebuffer.  Sending more than 128 triplets can overflow |
++| into live firmware state and cause stuck/repeated keys.   |
++| This driver caps each Direct frame at 126 slots (7 full   |
++| 54-byte HID payloads) and never emits the 8th short packet|
++| used only for raw slots 126/127.                          |
++\*---------------------------------------------------------*/
++#define EVISION_KB_DIRECT_COLOR_SLOTS               126
++#define EVISION_KB_DIRECT_FRAMEBUFFER_SLOTS         128
++#define EVISION_KB_DIRECT_LOGICAL_LED_COUNT         104
++#define EVISION_KB_DIRECT_UNMAPPED_LED              0xFF
++
+ static unsigned int matrix_map[6][23] =
+     { {   0,  NA,  1,    2,   3,   4,  NA,   5,   6,   7,   8,  NA,   9,  10,  11,  12,  14,  15,  16,  NA,  NA,  NA,  NA },
+       {  21,  22,  23,  24,  25,  26,  27,  28,  29,  30,  31,  NA,  32,  33,  34,  NA,  35,  36,  37,  38,  39,  40,  41 },
+@@ -23,20 +41,66 @@ static unsigned int matrix_map[6][23] =
+       {  84,  NA,  86,  87,  88,  89,  NA,  90,  NA,  91,  92,  93,  94,  95,  97,  NA,  NA,  99,  NA, 101, 102, 103, 104 },
+       { 105, 106, 107,  NA,  NA,  NA,  NA, 108,  NA,  NA,  NA,  NA, 109, 110, 111, 113, 119, 120, 121, 123,  NA, 124,  NA } };
+ 
++
++/*---------------------------------------------------------*\
++| Firmware-native raw 0x12 layout for 320F:5000 Direct.     |
++| Column-major raw slots map onto a 104-key ANSI logical    |
++| matrix.  Repeated logical indices drive dual emitters     |
++| under Enter / both Shifts.  Raw slot 126 is NumPad Enter; |
++| raw slot 127 has no physical LED.                         |
++\*---------------------------------------------------------*/
++static unsigned int direct_matrix_map[6][23] =
++    { {   0,  NA,   1,   2,   3,   4,  NA,   5,   6,   7,   8,  NA,   9,  10,  11,  12,  13,  14,  15,  NA,  NA,  NA,  NA },
++      {  16,  17,  18,  19,  20,  21,  22,  23,  24,  25,  26,  NA,  27,  28,  29,  NA,  30,  31,  32,  33,  34,  35,  36 },
++      {  37,  NA,  38,  39,  40,  41,  NA,  42,  43,  44,  45,  46,  47,  48,  49,  50,  51,  52,  53,  54,  55,  56,  57 },
++      {  58,  NA,  59,  60,  61,  62,  NA,  63,  64,  65,  66,  67,  68,  69,  70,  NA,  NA,  NA,  NA,  71,  72,  73,  NA },
++      {  74,  NA,  75,  76,  77,  78,  NA,  79,  NA,  80,  81,  82,  83,  84,  85,  NA,  NA,  86,  NA,  87,  88,  89,  90 },
++      {  91,  92,  93,  NA,  NA,  NA,  NA,  94,  NA,  NA,  NA,  NA,  95,  96,  97,  98,  99, 100, 101, 102,  NA, 103,  NA } };
++
++/*---------------------------------------------------------*\
++| Raw 0x12 framebuffer slot -> OpenRGB logical LED index.   |
++\*---------------------------------------------------------*/
++static const unsigned char direct_raw_to_logical_led[EVISION_KB_DIRECT_FRAMEBUFFER_SLOTS] =
++    {
++          0,  16,  37,  58,  74,  91,  33, EVISION_KB_DIRECT_UNMAPPED_LED,   1,  17,  38,  59,  74,  92,  34, EVISION_KB_DIRECT_UNMAPPED_LED,
++          2,  18,  39,  60,  75,  93,  35, EVISION_KB_DIRECT_UNMAPPED_LED,   3,  19,  40,  61,  76, EVISION_KB_DIRECT_UNMAPPED_LED,  36, EVISION_KB_DIRECT_UNMAPPED_LED,
++          4,  20,  41,  62,  77, EVISION_KB_DIRECT_UNMAPPED_LED,  54, EVISION_KB_DIRECT_UNMAPPED_LED,   5,  21,  42,  63,  78,  94,  55, EVISION_KB_DIRECT_UNMAPPED_LED,
++          6,  22,  43,  64,  79, EVISION_KB_DIRECT_UNMAPPED_LED,  56, EVISION_KB_DIRECT_UNMAPPED_LED,   7,  23,  44,  65,  80, EVISION_KB_DIRECT_UNMAPPED_LED,  71, EVISION_KB_DIRECT_UNMAPPED_LED,
++          8,  24,  45,  66,  81, EVISION_KB_DIRECT_UNMAPPED_LED,  72, EVISION_KB_DIRECT_UNMAPPED_LED,   9,  25,  46,  67,  82,  95,  73, EVISION_KB_DIRECT_UNMAPPED_LED,
++         10,  26,  47,  68,  83,  96,  57, EVISION_KB_DIRECT_UNMAPPED_LED,  11,  27,  48,  69,  84,  97,  88, EVISION_KB_DIRECT_UNMAPPED_LED,
++         12,  28,  49,  70,  85,  98,  89, EVISION_KB_DIRECT_UNMAPPED_LED,  13,  29,  50,  70,  85,  99, 102, EVISION_KB_DIRECT_UNMAPPED_LED,
++         14,  30,  51,  32,  86, 100, 103, EVISION_KB_DIRECT_UNMAPPED_LED,  15,  31,  52,  53,  87, 101,  90, EVISION_KB_DIRECT_UNMAPPED_LED
++    };
++
++static const char* direct_led_names[EVISION_KB_DIRECT_LOGICAL_LED_COUNT] =
++    {
++        "Key: Escape", "Key: F1", "Key: F2", "Key: F3", "Key: F4", "Key: F5", "Key: F6", "Key: F7", "Key: F8", "Key: F9", "Key: F10", "Key: F11", "Key: F12", "Key: Print Screen", "Key: Scroll Lock", "Key: Pause/Break",
++        "Key: `", "Key: 1", "Key: 2", "Key: 3", "Key: 4", "Key: 5", "Key: 6", "Key: 7", "Key: 8", "Key: 9", "Key: 0", "Key: -", "Key: =", "Key: Backspace", "Key: Insert", "Key: Home", "Key: Page Up", "Key: Num Lock", "Key: Number Pad /", "Key: Number Pad *", "Key: Number Pad -",
++        "Key: Tab", "Key: Q", "Key: W", "Key: E", "Key: R", "Key: T", "Key: Y", "Key: U", "Key: I", "Key: O", "Key: P", "Key: [", "Key: ]", "Key: \\", "Key: Delete", "Key: End", "Key: Page Down", "Key: Number Pad 7", "Key: Number Pad 8", "Key: Number Pad 9", "Key: Number Pad +",
++        "Key: Caps Lock", "Key: A", "Key: S", "Key: D", "Key: F", "Key: G", "Key: H", "Key: J", "Key: K", "Key: L", "Key: ;", "Key: '", "Key: Enter", "Key: Number Pad 4", "Key: Number Pad 5", "Key: Number Pad 6",
++        "Key: Left Shift", "Key: Z", "Key: X", "Key: C", "Key: V", "Key: B", "Key: N", "Key: M", "Key: ,", "Key: .", "Key: /", "Key: Right Shift", "Key: Up Arrow", "Key: Number Pad 1", "Key: Number Pad 2", "Key: Number Pad 3", "Key: Number Pad Enter",
++        "Key: Left Control", "Key: Left Windows", "Key: Left Alt", "Key: Space", "Key: Right Alt", "Key: Fn", "Key: Menu", "Key: Right Control", "Key: Left Arrow", "Key: Down Arrow", "Key: Right Arrow", "Key: Number Pad 0", "Key: Number Pad ."
++    };
++
++
+ /**------------------------------------------------------------------*\
+     @name EVision Keyboard
+     @category Keyboard
+     @type USB
+     @save :robot:
+-    @direct :x:
++    @direct :white_check_mark:
+     @effects :white_check_mark:
+     @detectors DetectEVisionKeyboards
+-    @comment
++    @comment Direct (0x12) for 320F:5000 bcdDevice 0x0103/0x0104 only; other releases unchanged
+ \*-------------------------------------------------------------------*/
+ 
+ RGBController_EVisionKeyboard::RGBController_EVisionKeyboard(EVisionKeyboardController* controller_ptr)
+ {
+     controller                      = controller_ptr;
++    direct_active                   = false;
++    keepalive_thread_run            = false;
++    keepalive_thread                = nullptr;
++    last_update_time                = std::chrono::steady_clock::now();
+ 
+     name                            = controller->GetNameString();
+     vendor                          = "EVision";
+@@ -45,6 +109,18 @@ RGBController_EVisionKeyboard::RGBController_EVisionKeyboard(EVisionKeyboardCont
+     location                        = controller->GetDeviceLocation();
+     serial                          = controller->GetSerialString();
+ 
++    if(controller->SupportsDirect())
++    {
++        description                 = "EVision Keyboard Device (320F:5000 Direct)";
++
++        mode Direct;
++        Direct.name                 = "Direct";
++        Direct.value                = EVISION_KB_MODE_DIRECT;
++        Direct.flags                = MODE_FLAG_HAS_PER_LED_COLOR;
++        Direct.color_mode           = MODE_COLORS_PER_LED;
++        modes.push_back(Direct);
++    }
++
+     mode Custom;
+     Custom.name                     = "Custom";
+     Custom.value                    = EVISION_KB_MODE_CUSTOM;
+@@ -298,12 +374,30 @@ RGBController_EVisionKeyboard::RGBController_EVisionKeyboard(EVisionKeyboardCont
+     modes.push_back(ReactiveLine);
+ 
+     SetupZones();
++
++    if(controller->SupportsDirect())
++    {
++        keepalive_thread_run = true;
++        keepalive_thread = new std::thread(&RGBController_EVisionKeyboard::KeepaliveThreadFunction, this);
++    }
+ }
+ 
+ RGBController_EVisionKeyboard::~RGBController_EVisionKeyboard()
+ {
+     Shutdown();
+ 
++    if(keepalive_thread != nullptr)
++    {
++        keepalive_thread_run = false;
++        keepalive_thread->join();
++        delete keepalive_thread;
++    }
++
++    if(direct_active.exchange(false))
++    {
++        controller->SendKeyboardDirectEnd();
++    }
++
+     delete controller;
+ }
+ 
+@@ -313,19 +407,26 @@ void RGBController_EVisionKeyboard::SetupZones()
+ 
+     new_zone.name               = "Keyboard";
+     new_zone.type               = ZONE_TYPE_MATRIX;
+-    new_zone.leds_min           = 126;
+-    new_zone.leds_max           = 126;
+-    new_zone.leds_count         = 126;
+-    new_zone.matrix_map.Set(6, 23, (unsigned int *)&matrix_map);
++    new_zone.leds_min           = controller->SupportsDirect() ? EVISION_KB_DIRECT_LOGICAL_LED_COUNT : 126;
++    new_zone.leds_max           = controller->SupportsDirect() ? EVISION_KB_DIRECT_LOGICAL_LED_COUNT : 126;
++    new_zone.leds_count         = controller->SupportsDirect() ? EVISION_KB_DIRECT_LOGICAL_LED_COUNT : 126;
++    new_zone.matrix_map.Set(6, 23, controller->SupportsDirect() ? (unsigned int *)&direct_matrix_map : (unsigned int *)&matrix_map);
+ 
+     zones.push_back(new_zone);
+ 
+-    for(int led_idx = 0; led_idx < 126; led_idx++)
++    for(unsigned int led_idx = 0; led_idx < new_zone.leds_count; led_idx++)
+     {
+         led new_led;
+ 
+-        new_led.name = "Keyboard LED ";
+-        new_led.name.append(std::to_string(led_idx));
++        if(controller->SupportsDirect())
++        {
++            new_led.name = direct_led_names[led_idx];
++        }
++        else
++        {
++            new_led.name = "Keyboard LED ";
++            new_led.name.append(std::to_string(led_idx));
++        }
+ 
+         leds.push_back(new_led);
+     }
+@@ -335,20 +436,64 @@ void RGBController_EVisionKeyboard::SetupZones()
+ 
+ void RGBController_EVisionKeyboard::DeviceUpdateLEDs()
+ {
+-    unsigned char color_data[7*0x36];
++    std::lock_guard<std::mutex> update_lock(direct_update_mutex);
++
++    unsigned char color_data[EVISION_KB_DIRECT_FRAMEBUFFER_SLOTS * 3];
++    unsigned int  color_data_size = 126 * 3;
++
++    memset(color_data, 0x00, sizeof(color_data));
++    last_update_time = std::chrono::steady_clock::now();
+ 
+-    for(int led_idx = 0; led_idx < 126; led_idx++)
++    if(controller->SupportsDirect())
+     {
+-        color_data[(3 * led_idx) + 0] = RGBGetRValue(colors[led_idx]);
+-        color_data[(3 * led_idx) + 1] = RGBGetGValue(colors[led_idx]);
+-        color_data[(3 * led_idx) + 2] = RGBGetBValue(colors[led_idx]);
++        color_data_size = EVISION_KB_DIRECT_COLOR_SLOTS * 3;
++
++        /*-------------------------------------------------*\
++        | Scatter the 104 OpenRGB keys through the firmware |
++        | raw map.  Secondary Enter/Shift emitters and      |
++        | NumPad Enter (raw 126) follow the same table.     |
++        \*-------------------------------------------------*/
++        for(unsigned int framebuffer_slot = 0; framebuffer_slot < EVISION_KB_DIRECT_COLOR_SLOTS; framebuffer_slot++)
++        {
++            unsigned int led_idx = direct_raw_to_logical_led[framebuffer_slot];
++
++            if(led_idx >= EVISION_KB_DIRECT_LOGICAL_LED_COUNT)
++            {
++                continue;
++            }
++
++            color_data[(3 * framebuffer_slot) + 0] = RGBGetRValue(colors[led_idx]);
++            color_data[(3 * framebuffer_slot) + 1] = RGBGetGValue(colors[led_idx]);
++            color_data[(3 * framebuffer_slot) + 2] = RGBGetBValue(colors[led_idx]);
++        }
++    }
++    else
++    {
++        for(int led_idx = 0; led_idx < 126; led_idx++)
++        {
++            color_data[(3 * led_idx) + 0] = RGBGetRValue(colors[led_idx]);
++            color_data[(3 * led_idx) + 1] = RGBGetGValue(colors[led_idx]);
++            color_data[(3 * led_idx) + 2] = RGBGetBValue(colors[led_idx]);
++        }
+     }
+ 
+-    controller->SetKeyboardColors
+-                    (
+-                    color_data,
+-                    0x36 * 7
+-                    );
++    if(modes[active_mode].value == EVISION_KB_MODE_DIRECT)
++    {
++        controller->SetKeyboardColorsDirect
++                        (
++                        color_data,
++                        color_data_size
++                        );
++        direct_active.store(true);
++    }
++    else
++    {
++        controller->SetKeyboardColors
++                        (
++                        color_data,
++                        color_data_size
++                        );
++    }
+ }
+ 
+ void RGBController_EVisionKeyboard::DeviceUpdateZoneLEDs(int /*zone*/)
+@@ -363,6 +508,16 @@ void RGBController_EVisionKeyboard::DeviceUpdateSingleLED(int /*led*/)
+ 
+ void RGBController_EVisionKeyboard::DeviceUpdateMode()
+ {
++    if(modes[active_mode].value == EVISION_KB_MODE_DIRECT)
++    {
++        return;
++    }
++
++    if(direct_active.exchange(false))
++    {
++        controller->SendKeyboardDirectEnd();
++    }
++
+     unsigned char red    = 0x00;
+     unsigned char grn    = 0x00;
+     unsigned char blu    = 0x00;
+@@ -387,3 +542,26 @@ void RGBController_EVisionKeyboard::DeviceUpdateMode()
+             blu
+             );
+ }
++
++void RGBController_EVisionKeyboard::KeepaliveThreadFunction()
++{
++    while(keepalive_thread_run.load())
++    {
++        if(direct_active.load())
++        {
++            bool update_required = false;
++
++            {
++                std::lock_guard<std::mutex> update_lock(direct_update_mutex);
++                update_required = (std::chrono::steady_clock::now() - last_update_time) > 100ms;
++            }
++
++            if(update_required)
++            {
++                UpdateLEDsInternal();
++            }
++        }
++
++        std::this_thread::sleep_for(5ms);
++    }
++}
+diff --git a/Controllers/EVisionKeyboardController/EVisionV2KeyboardController/RGBController_EVisionKeyboard.h b/Controllers/EVisionKeyboardController/EVisionV2KeyboardController/RGBController_EVisionKeyboard.h
+index 80c7c66..7464451 100644
+--- a/Controllers/EVisionKeyboardController/EVisionV2KeyboardController/RGBController_EVisionKeyboard.h
++++ b/Controllers/EVisionKeyboardController/EVisionV2KeyboardController/RGBController_EVisionKeyboard.h
+@@ -12,6 +12,10 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++#include <chrono>
++#include <mutex>
++#include <thread>
+ #include "RGBController.h"
+ #include "EVisionKeyboardController.h"
+ 
+@@ -29,6 +33,13 @@ public:
+ 
+     void        DeviceUpdateMode();
+ 
++    void        KeepaliveThreadFunction();
++
+ private:
+     EVisionKeyboardController*  controller;
++    std::atomic<bool>           direct_active;
++    std::atomic<bool>           keepalive_thread_run;
++    std::thread*                keepalive_thread;
++    std::mutex                  direct_update_mutex;
++    std::chrono::time_point<std::chrono::steady_clock> last_update_time;
+ };
+-- 
+2.47.3
+
